@@ -33,6 +33,7 @@
 #include <libboot_control_qti.h>
 
 #include <map>
+#include <memory>
 #include <list>
 #include <string>
 #include <vector>
@@ -52,7 +53,7 @@
 #include <libboot_control/libboot_control.h>
 
 #define BOOTDEV_DIR "/dev/block/bootdevice/by-name"
-#define BOOT_IMG_PTN_NAME "boot"
+#define BOOT_IMG_PTN_NAME "boot_"
 #define LUN_NAME_END_LOC 14
 #define BOOT_SLOT_PROP "ro.boot.slot_suffix"
 #define VENDOR_BOOTCTRL_ENABLE  "ro.vendor.bootctrl.enable"
@@ -80,6 +81,12 @@ enum part_attr_type {
 	ATTR_UNBOOTABLE,
 };
 
+enum part_stat_result_type {
+	PARTITION_FOUND,
+	PARTITION_MISSING,
+	PARTITION_STAT_ERROR,
+};
+
 bool mGvmqPlatform = false;
 
 using ::android::bootable::GetMiscVirtualAbMergeStatus;
@@ -93,42 +100,55 @@ unsigned int kMaxNumSlots = 2;
 static int get_partition_attribute(char *partname,
 		enum part_attr_type part_attr)
 {
-	struct gpt_disk *disk = NULL;
 	uint8_t *pentry = NULL;
-	int retval = -1;
 	uint8_t *attr = NULL;
 	if (!partname)
-		goto error;
-	disk = gpt_disk_alloc();
-	if (!disk) {
+		return -1;
+	std::unique_ptr<struct gpt_disk, decltype(&gpt_disk_free)> disk_raii(gpt_disk_alloc(), &gpt_disk_free);
+	if (!disk_raii.get()) {
 		ALOGE("%s: Failed to alloc disk struct", __func__);
-		goto error;
+		return -1;
 	}
-	if (gpt_disk_get_disk_info(partname, disk)) {
+	if (gpt_disk_get_disk_info(partname, disk_raii.get())) {
 		ALOGE("%s: Failed to get disk info", __func__);
-		goto error;
+		return -1;
 	}
-	pentry = gpt_disk_get_pentry(disk, partname, PRIMARY_GPT);
+	pentry = gpt_disk_get_pentry(disk_raii.get(), partname, PRIMARY_GPT);
 	if (!pentry) {
-		ALOGE("%s: pentry does not exist in disk struct",
-				__func__);
-		goto error;
+		ALOGE("%s: pentry does not exist in disk struct",  __func__);
+		return -1;
 	}
 	attr = pentry + AB_FLAG_OFFSET;
 	if (part_attr == ATTR_SLOT_ACTIVE)
-		retval = !!(*attr & AB_PARTITION_ATTR_SLOT_ACTIVE);
+		return !!(*attr & AB_PARTITION_ATTR_SLOT_ACTIVE);
 	else if (part_attr == ATTR_BOOT_SUCCESSFUL)
-		retval = !!(*attr & AB_PARTITION_ATTR_BOOT_SUCCESSFUL);
+		return !!(*attr & AB_PARTITION_ATTR_BOOT_SUCCESSFUL);
 	else if (part_attr == ATTR_UNBOOTABLE)
-		retval = !!(*attr & AB_PARTITION_ATTR_UNBOOTABLE);
-	else
-		retval = -1;
-	gpt_disk_free(disk);
-	return retval;
-error:
-	if (disk)
-		gpt_disk_free(disk);
-	return retval;
+		return !!(*attr & AB_PARTITION_ATTR_UNBOOTABLE);
+	return -1;
+}
+
+// Stat a block device. First stat using lstat, if successful make sure that
+// stat is successful as well. This minimizes the risk of missing selinux
+// permissions.
+enum part_stat_result_type stat_block_device(const char *dev_path)
+{
+	struct stat st;
+	if (lstat(dev_path, &st)) {
+		// Partition could not be found
+		return PARTITION_MISSING;
+	}
+	errno = 0;
+	if (stat(dev_path, &st)) {
+		// Symbolic link exists, but unable to stat the target.
+		// Either the file does not exist (broken symlink) or
+		// missing selinux permission on block device
+		ALOGE("Unable to stat block device: %s, %s",
+			dev_path,
+			strerror(errno));
+		return PARTITION_MISSING;
+	}
+	return PARTITION_FOUND;
 }
 
 //Set a particular attribute for all the partitions in a
@@ -138,19 +158,17 @@ static int update_slot_attribute(const char *slot,
 {
 	unsigned int i = 0;
 	char buf[PATH_MAX];
-	struct stat st;
-	struct gpt_disk *disk = NULL;
 	uint8_t *pentry = NULL;
 	uint8_t *pentry_bak = NULL;
-	int rc = -1;
 	uint8_t *attr = NULL;
 	uint8_t *attr_bak = NULL;
+	std::unique_ptr<struct gpt_disk, decltype(&gpt_disk_free)> disk_raii(nullptr, &gpt_disk_free);
 	char partName[MAX_GPT_NAME_SIZE + 1] = {0};
 	const char ptn_list[][MAX_GPT_NAME_SIZE] = { AB_PTN_LIST };
 	int slot_name_valid = 0;
 	if (!slot) {
 		ALOGE("%s: Invalid argument", __func__);
-		goto error;
+		return -1;
 	}
 	for (i = 0; slot_suffix_arr[i] != NULL; i++)
 	{
@@ -160,7 +178,7 @@ static int update_slot_attribute(const char *slot,
 	}
 	if (!slot_name_valid) {
 		ALOGE("%s: Invalid slot name", __func__);
-		goto error;
+		return -1;
 	}
 	for (i=0; i < ARRAY_SIZE(ptn_list); i++) {
 		memset(buf, '\0', sizeof(buf));
@@ -171,9 +189,12 @@ static int update_slot_attribute(const char *slot,
                                         ptn_list[i],
 					AB_SLOT_A_SUFFIX
 					);
-		if (stat(buf, &st)) {
+		enum part_stat_result_type stat_result = stat_block_device(buf);
+		if (stat_result == PARTITION_MISSING) {
 			//partition does not have _a version
 			continue;
+		} else if (stat_result == PARTITION_STAT_ERROR) {
+			return -1;
 		}
 		memset(buf, '\0', sizeof(buf));
 		snprintf(buf, sizeof(buf) - 1,
@@ -182,9 +203,12 @@ static int update_slot_attribute(const char *slot,
                                         ptn_list[i],
 					AB_SLOT_B_SUFFIX
 					);
-		if (stat(buf, &st)) {
-			//partition does not have _a version
+		stat_result = stat_block_device(buf);
+		if (stat_result == PARTITION_MISSING) {
+			//partition does not have _b version
 			continue;
+		} else if (stat_result == PARTITION_STAT_ERROR) {
+			return -1;
 		}
 		memset(partName, '\0', sizeof(partName));
 		snprintf(partName,
@@ -192,26 +216,26 @@ static int update_slot_attribute(const char *slot,
 				"%s%s",
 				ptn_list[i],
 				slot);
-		disk = gpt_disk_alloc();
-		if (!disk) {
+		disk_raii = std::unique_ptr<struct gpt_disk, decltype(&gpt_disk_free)>(
+			gpt_disk_alloc(), &gpt_disk_free);
+		if (!disk_raii.get()) {
 			ALOGE("%s: Failed to alloc disk struct",
 					__func__);
-			goto error;
+			return -1;
 		}
-		rc = gpt_disk_get_disk_info(partName, disk);
-		if (rc != 0) {
+		if (gpt_disk_get_disk_info(partName, disk_raii.get()) != 0) {
 			ALOGE("%s: Failed to get disk info for %s",
 					__func__,
 					partName);
-			goto error;
+			return -1;
 		}
-		pentry = gpt_disk_get_pentry(disk, partName, PRIMARY_GPT);
-		pentry_bak = gpt_disk_get_pentry(disk, partName, SECONDARY_GPT);
+		pentry = gpt_disk_get_pentry(disk_raii.get(), partName, PRIMARY_GPT);
+		pentry_bak = gpt_disk_get_pentry(disk_raii.get(), partName, SECONDARY_GPT);
 		if (!pentry || !pentry_bak) {
 			ALOGE("%s: Failed to get pentry/pentry_bak for %s",
 					__func__,
 					partName);
-			goto error;
+			return -1;
 		}
 		attr = pentry + AB_FLAG_OFFSET;
 		attr_bak = pentry_bak + AB_FLAG_OFFSET;
@@ -227,28 +251,23 @@ static int update_slot_attribute(const char *slot,
 			*attr_bak = (*attr) | AB_PARTITION_ATTR_SLOT_ACTIVE;
 		} else {
 			ALOGE("%s: Unrecognized attr", __func__);
-			goto error;
+			return -1;
 		}
-		if (gpt_disk_update_crc(disk)) {
+		if (gpt_disk_update_crc(disk_raii.get())) {
 			ALOGE("%s: Failed to update crc for %s",
 					__func__,
 					partName);
-			goto error;
+			return -1;
 		}
-		if (gpt_disk_commit(disk)) {
+		if (gpt_disk_commit(disk_raii.get())) {
 			ALOGE("%s: Failed to write back entry for %s",
 					__func__,
 					partName);
-			goto error;
+			return -1;
 		}
-		gpt_disk_free(disk);
-		disk = NULL;
 	}
+	// Successful
 	return 0;
-error:
-	if (disk)
-		gpt_disk_free(disk);
-	return -1;
 }
 
 static int boot_control_check_slot_sanity(unsigned slot)
@@ -273,18 +292,15 @@ static struct gpt_disk* boot_ctl_get_disk_info(char *partition)
 	if (!disk) {
 		ALOGE("%s: Failed to alloc disk",
 				__func__);
-		goto error;
+		return NULL;
 	}
 	if (gpt_disk_get_disk_info(partition, disk)) {
 		ALOGE("failed to get disk info for %s",
 				partition);
-		goto error;
+		gpt_disk_free(disk);
+		return NULL;
 	}
 	return disk;
-error:
-	if (disk)
-		gpt_disk_free(disk);
-	return NULL;
 }
 
 //The argument here is a vector of partition names(including the slot suffix)
@@ -293,7 +309,8 @@ static int boot_ctl_set_active_slot_for_partitions(vector<string> part_list,
 		unsigned slot)
 {
 	char buf[PATH_MAX] = {0};
-	struct gpt_disk *disk = NULL;
+	std::unique_ptr<struct gpt_disk, decltype(&gpt_disk_free)> disk_raii(nullptr, &gpt_disk_free);
+	std::unique_ptr<struct gpt_disk, decltype(&gpt_disk_free)> diskB_raii(nullptr, &gpt_disk_free);
 	char slotA[MAX_GPT_NAME_SIZE + 1] = {0};
 	char slotB[MAX_GPT_NAME_SIZE + 1] = {0};
 	char active_guid[TYPE_GUID_SIZE + 1] = {0};
@@ -304,8 +321,8 @@ static int boot_ctl_set_active_slot_for_partitions(vector<string> part_list,
 	//Pointer to partition entry of current 'B' partition
 	uint8_t *pentryB = NULL;
 	uint8_t *pentryB_bak = NULL;
-	struct stat st;
 	vector<string>::iterator partition_iterator;
+	bool sameDisk = false;
 
 	for (partition_iterator = part_list.begin();
 			partition_iterator != part_list.end();
@@ -315,21 +332,31 @@ static int boot_ctl_set_active_slot_for_partitions(vector<string> part_list,
 		string prefix = *partition_iterator;
 		if (prefix.size() < (strlen(AB_SLOT_A_SUFFIX) + 1)) {
 			ALOGE("Invalid partition name: %s", prefix.c_str());
-			goto error;
+			return -1;
 		}
 		prefix.resize(prefix.size() - strlen(AB_SLOT_A_SUFFIX));
 		//Check if A/B versions of this ptn exist
 		snprintf(buf, sizeof(buf) - 1, "%s/%s%s", BOOT_DEV_DIR,
 				prefix.c_str(),
 				AB_SLOT_A_SUFFIX);
-		if (stat(buf, &st))
+		enum part_stat_result_type stat_result = stat_block_device(buf);
+		if (stat_result == PARTITION_MISSING) {
+			//partition does not have _a version
 			continue;
+		} else if (stat_result == PARTITION_STAT_ERROR) {
+			return -1;
+		}
 		memset(buf, '\0', sizeof(buf));
 		snprintf(buf, sizeof(buf) - 1, "%s/%s%s", BOOT_DEV_DIR,
 				prefix.c_str(),
 				AB_SLOT_B_SUFFIX);
-		if (stat(buf, &st))
+		stat_result = stat_block_device(buf);
+		if (stat_result == PARTITION_MISSING) {
+			//partition does not have _b version
 			continue;
+		} else if (stat_result == PARTITION_STAT_ERROR) {
+			return -1;
+		}
 		memset(slotA, 0, sizeof(slotA));
 		memset(slotB, 0, sizeof(slotA));
 		snprintf(slotA, sizeof(slotA) - 1, "%s%s", prefix.c_str(),
@@ -338,23 +365,44 @@ static int boot_ctl_set_active_slot_for_partitions(vector<string> part_list,
 				AB_SLOT_B_SUFFIX);
 		//Get the disk containing the partitions that were passed in.
 		//All partitions passed in must lie on the same disk.
-		if (!disk) {
-			disk = boot_ctl_get_disk_info(slotA);
-			if (!disk)
-				goto error;
+		if (!disk_raii.get()) {
+			disk_raii = std::unique_ptr<struct gpt_disk, decltype(&gpt_disk_free)>(
+				boot_ctl_get_disk_info(slotA), &gpt_disk_free);
+			if (!disk_raii.get()) {
+				return -1;
+			}
 		}
+
+		if (!sameDisk && !diskB_raii.get()) {
+			diskB_raii = std::unique_ptr<struct gpt_disk, decltype(&gpt_disk_free)>(
+				boot_ctl_get_disk_info(slotB), &gpt_disk_free);
+			if (!diskB_raii.get()) {
+				return -1;
+			}
+
+			if (!strncmp(disk_raii.get()->devpath, diskB_raii.get()->devpath, PATH_MAX)) {
+				diskB_raii.reset();
+				sameDisk = true;
+			}
+		}
+
 		//Get partition entry for slot A & B from the primary
 		//and backup tables.
-		pentryA = gpt_disk_get_pentry(disk, slotA, PRIMARY_GPT);
-		pentryA_bak = gpt_disk_get_pentry(disk, slotA, SECONDARY_GPT);
-		pentryB = gpt_disk_get_pentry(disk, slotB, PRIMARY_GPT);
-		pentryB_bak = gpt_disk_get_pentry(disk, slotB, SECONDARY_GPT);
+		pentryA = gpt_disk_get_pentry(disk_raii.get(), slotA, PRIMARY_GPT);
+		pentryA_bak = gpt_disk_get_pentry(disk_raii.get(), slotA, SECONDARY_GPT);
+		if (diskB_raii.get()) {
+			pentryB = gpt_disk_get_pentry(diskB_raii.get(), slotB, PRIMARY_GPT);
+			pentryB_bak = gpt_disk_get_pentry(diskB_raii.get(), slotB, SECONDARY_GPT);
+		} else {
+			pentryB = gpt_disk_get_pentry(disk_raii.get(), slotB, PRIMARY_GPT);
+			pentryB_bak = gpt_disk_get_pentry(disk_raii.get(), slotB, SECONDARY_GPT);
+		}
 		if ( !pentryA || !pentryA_bak || !pentryB || !pentryB_bak) {
 			//None of these should be NULL since we have already
 			//checked for A & B versions earlier.
 			ALOGE("Slot pentries for %s not found.",
 					prefix.c_str());
-			goto error;
+			return -1;
 		}
 		memset(active_guid, '\0', sizeof(active_guid));
 		memset(inactive_guid, '\0', sizeof(inactive_guid));
@@ -374,7 +422,7 @@ static int boot_ctl_set_active_slot_for_partitions(vector<string> part_list,
 		} else {
 			ALOGE("Both A & B for %s are inactive..Aborting",
 					prefix.c_str());
-			goto error;
+			return -1;
 		}
 		if (!strncmp(slot_suffix_arr[slot], AB_SLOT_A_SUFFIX,
 					strlen(AB_SLOT_A_SUFFIX))){
@@ -399,30 +447,41 @@ static int boot_ctl_set_active_slot_for_partitions(vector<string> part_list,
 		} else {
 			//Something has gone terribly terribly wrong
 			ALOGE("%s: Unknown slot suffix!", __func__);
-			goto error;
+			return -1;
 		}
-		if (disk) {
-			if (gpt_disk_update_crc(disk) != 0) {
+		if (disk_raii.get()) {
+			if (gpt_disk_update_crc(disk_raii.get()) != 0) {
 				ALOGE("%s: Failed to update gpt_disk crc",
 						__func__);
-				goto error;
+				return -1;
+			}
+		}
+
+		if (diskB_raii.get()) {
+			if (gpt_disk_update_crc(diskB_raii.get()) != 0) {
+				ALOGE("%s: Failed to update gpt_disk crc",
+						__func__);
+				return -1;
 			}
 		}
 	}
 	//write updated content to disk
-	if (disk) {
-		if (gpt_disk_commit(disk)) {
+	if (disk_raii.get()) {
+		if (gpt_disk_commit(disk_raii.get())) {
 			ALOGE("Failed to commit disk entry");
-			goto error;
+			return -1;
 		}
-		gpt_disk_free(disk);
 	}
-	return 0;
 
-error:
-	if (disk)
-		gpt_disk_free(disk);
-	return -1;
+	if (diskB_raii.get()) {
+		if (gpt_disk_commit(diskB_raii.get())) {
+			ALOGE("Failed to commit disk entry");
+			return -1;
+		}
+	}
+
+	// Successful
+	return 0;
 }
 
 bool bootcontrol_init()
@@ -447,25 +506,27 @@ unsigned get_number_slots()
 		ALOGE("%s: Failed to open bootdev dir (%s)",
 				__func__,
 				strerror(errno));
-		goto error;
+		return 0;
 	}
 	while ((de = readdir(dir_bootdev))) {
 		if (de->d_name[0] == '.')
 			continue;
+		static_assert(AB_SLOT_A_SUFFIX[0] == '_', "Breaking change to slot A suffix");
+		static_assert(AB_SLOT_B_SUFFIX[0] == '_', "Breaking change to slot B suffix");
 		if (!strncmp(de->d_name, BOOT_IMG_PTN_NAME,
 					strlen(BOOT_IMG_PTN_NAME)))
 			slot_count++;
 	}
 	closedir(dir_bootdev);
 	return slot_count;
-error:
-	if (dir_bootdev)
-		closedir(dir_bootdev);
-	return 0;
 }
 
 unsigned get_current_slot()
 {
+	//The HAL spec requires that we return a number between
+	//0 to num_slots - 1. Since something went wrong here we
+	//are just going to return the default slot.
+
 	uint32_t num_slots = 0;
 	char bootSlotProp[PROPERTY_VALUE_MAX] = {'\0'};
 	unsigned i = 0;
@@ -478,7 +539,7 @@ unsigned get_current_slot()
 	if (!strncmp(bootSlotProp, "N/A", strlen("N/A"))) {
 		ALOGE("%s: Unable to read boot slot property",
 				__func__);
-		goto error;
+		return 0;
 	}
 	//Iterate through a list of partitons named as boot+suffix
 	//and see which one is currently active.
@@ -488,10 +549,6 @@ unsigned get_current_slot()
 					strlen(slot_suffix_arr[i])))
 				return i;
 	}
-error:
-	//The HAL spec requires that we return a number between
-	//0 to num_slots - 1. Since something went wrong here we
-	//are just going to return the default slot.
 	return 0;
 }
 
@@ -528,16 +585,15 @@ int mark_boot_successful(){
 	cur_slot = get_current_slot();
 	if (update_slot_attribute(slot_suffix_arr[cur_slot],
 				ATTR_BOOT_SUCCESSFUL)) {
-		goto error;
+		ALOGE("%s: Failed to mark boot successful", __func__);
+		return -1;
 	}
 	return 0;
-error:
-	ALOGE("%s: Failed to mark boot successful", __func__);
-	return -1;
 }
 
 int set_active_boot_slot(unsigned slot)
 {
+	unsigned original_slot = get_current_slot();
 	if (mGvmqPlatform) {
 		std::string err;
 		std::string misc_blk_device = get_bootloader_message_blk_device(&err);
@@ -583,23 +639,30 @@ int set_active_boot_slot(unsigned slot)
 
 	if (boot_control_check_slot_sanity(slot)) {
 		ALOGE("%s: Bad arguments", __func__);
-		goto error;
+		return -1;
 	}
 	//The partition list just contains prefixes(without the _a/_b) of the
 	//partitions that support A/B. In order to get the layout we need the
 	//actual names. To do this we append the slot suffix to every member
 	//in the list.
 	for (i = 0; i < ARRAY_SIZE(ptn_list); i++) {
-		//XBL, XBL_CFG, MULTIIMGOEM, MULTIIMGQTI are handled differrently
+               //XBL, XBL_CFG, MULTIIMGOEM, MULTIIMGQTI are handled differrently
                //for ufs devices so ignore them.
-		if (is_ufs && (!strncmp(ptn_list[i],PTN_XBL,strlen(ptn_list[i]))
-		    || !strncmp(ptn_list[i],PTN_XBL_CFG,strlen(ptn_list[i]))
-                    || !strncmp(ptn_list[i],PTN_MULTIIMGOEM,strlen(ptn_list[i]))
-                    || !strncmp(ptn_list[i],PTN_MULTIIMGQTI,strlen(ptn_list[i]))))
+               // BOOT LUN partitions have special handling and are handled at the end.
+               // Please add BOOT LUN partitions to the list if new partitions are added.
+               if (is_ufs && (!strcmp(ptn_list[i],PTN_XBL)
+                  || !strcmp(ptn_list[i],PTN_XBL_CFG)
+                  || !strcmp(ptn_list[i],PTN_XBL_AC_CFG)
+                  || !strcmp(ptn_list[i],PTN_TME_CFG)
+                  || !strcmp(ptn_list[i],PTN_TME_FW)
+                  || !strcmp(ptn_list[i],PTN_TME_SEQ_PATCH)
+                  || !strcmp(ptn_list[i],PTN_MULTIIMGOEM)
+                  || !strcmp(ptn_list[i],PTN_MULTIIMGQTI)))
 				continue;
-		//The partition list will be the list of _a partitions
+		//The partition list will be the list of partitions
+		//corresponding to the slot being set active
 		string cur_ptn = ptn_list[i];
-		cur_ptn.append(AB_SLOT_A_SUFFIX);
+		cur_ptn.append(slot_suffix_arr[slot]);
 		ptn_vec.push_back(cur_ptn);
 
 	}
@@ -613,7 +676,7 @@ int set_active_boot_slot(unsigned slot)
 	if (gpt_utils_get_partition_map(ptn_vec, ptn_map)) {
 		ALOGE("%s: Failed to get partition map",
 				__func__);
-		goto error;
+		return -1;
 	}
 	for (map_iter = ptn_map.begin(); map_iter != ptn_map.end(); map_iter++){
 		if (map_iter->second.size() < 1)
@@ -621,7 +684,7 @@ int set_active_boot_slot(unsigned slot)
 		if (boot_ctl_set_active_slot_for_partitions(map_iter->second,
 					slot)) {
 			ALOGE("%s: Failed to set active slot", __func__);
-			goto error;
+			return -1;
 		}
 	}
 	if (is_ufs) {
@@ -636,34 +699,42 @@ int set_active_boot_slot(unsigned slot)
 		} else {
 			//Something has gone terribly terribly wrong
 			ALOGE("%s: Unknown slot suffix!", __func__);
-			goto error;
+			return -1;
 		}
 		if (rc) {
 			ALOGE("%s: Failed to switch xbl boot partition",
 					__func__);
-			goto error;
+			for (map_iter = ptn_map.begin(); map_iter != ptn_map.end(); map_iter++){
+				if (map_iter->second.size() < 1)
+					continue;
+				if (boot_ctl_set_active_slot_for_partitions(map_iter->second,
+						original_slot)) {
+					ALOGE("%s: Failed to set active slot", __func__);
+					return -1;
+				}
+			}
+			return -1;
 		}
 	}
 	return 0;
-error:
-	return -1;
 }
 
 int set_slot_as_unbootable(unsigned slot)
 {
+	int retval = 0;
 	if (boot_control_check_slot_sanity(slot) != 0) {
 		ALOGE("%s: Argument check failed", __func__);
-		goto error;
+		retval = -1;
 	}
-	if (update_slot_attribute(slot_suffix_arr[slot],
+	if (retval == 0 && update_slot_attribute(slot_suffix_arr[slot],
 				ATTR_UNBOOTABLE)) {
-		goto error;
+		retval = -1;
 	}
-	return 0;
-error:
-	ALOGE("%s: Failed to mark slot unbootable", __func__);
-	return -1;
+	if (retval != 0)
+		ALOGE("%s: Failed to mark slot unbootable", __func__);
+	return retval;
 }
+
 int is_slot_bootable(unsigned slot)
 {
 	if (mGvmqPlatform) {
@@ -674,7 +745,7 @@ int is_slot_bootable(unsigned slot)
 
 	if (boot_control_check_slot_sanity(slot) != 0) {
 		ALOGE("%s: Argument check failed", __func__);
-		goto error;
+		return -1;
 	}
 	snprintf(bootPartition,
 			sizeof(bootPartition) - 1, "boot%s",
@@ -682,7 +753,6 @@ int is_slot_bootable(unsigned slot)
 	attr = get_partition_attribute(bootPartition, ATTR_UNBOOTABLE);
 	if (attr >= 0)
 		return !attr;
-error:
 	return -1;
 }
 
@@ -710,7 +780,7 @@ int is_slot_marked_successful(unsigned slot)
 
 	if (boot_control_check_slot_sanity(slot) != 0) {
 		ALOGE("%s: Argument check failed", __func__);
-		goto error;
+		return -1;
 	}
 	snprintf(bootPartition,
 			sizeof(bootPartition) - 1,
@@ -718,7 +788,6 @@ int is_slot_marked_successful(unsigned slot)
 	attr = get_partition_attribute(bootPartition, ATTR_BOOT_SUCCESSFUL);
 	if (attr >= 0)
 		return attr;
-error:
 	return -1;
 }
 
